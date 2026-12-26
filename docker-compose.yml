@@ -1,0 +1,34 @@
+# ugreen2mqtt: reads the NAS locally and sends only values to Home Assistant over MQTT.
+# Copy ugreen2mqtt.py to the NAS first and adjust the path below.
+services:
+  ugreen2mqtt:
+    image: python:3.13-alpine
+    container_name: ugreen2mqtt
+    restart: unless-stopped
+    # The container reaches the NAS at 127.0.0.1 and opens no port of its own.
+    network_mode: host
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command: ["python", "/app/ugreen2mqtt.py"]
+    volumes:
+      - /volume1/docker/ugreen2mqtt/ugreen2mqtt.py:/app/ugreen2mqtt.py:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - TZ=Europe/Berlin
+      # The NAS web interface, seen from the NAS itself
+      - UGOS_URL=https://127.0.0.1:9443
+      # A NAS administrator (best an account of its own, without two-factor login)
+      - UGOS_USERNAME=YOUR_NAS_USER
+      - UGOS_PASSWORD=YOUR_NAS_PASSWORD
+      # Home Assistant's MQTT broker (an IP address, .local names do not resolve here)
+      - MQTT_HOST=YOUR_BROKER_ADDRESS
+      - MQTT_PORT=1883
+      - MQTT_USERNAME=YOUR_MQTT_USER
+      - MQTT_PASSWORD=YOUR_MQTT_PASSWORD
+      # Seconds between two readings
+      - INTERVAL=30
+      # 1 also publishes the raw answers (without serial numbers) for troubleshooting
+      - DEBUG_RAW=0

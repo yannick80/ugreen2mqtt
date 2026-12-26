@@ -1,0 +1,5 @@
+# Errors only: the file stays compatible with older Python versions on purpose.
+line-length = 100
+
+[lint]
+select = ["E9", "F"]
