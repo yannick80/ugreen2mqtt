@@ -4,7 +4,7 @@ Reads a UGREEN NAS (UGOS Pro) **on the NAS itself** and publishes its values to 
 Assistant over MQTT. The administrator password the UGOS interface asks for stays on the
 NAS: Home Assistant only receives readings.
 
-> Status: **0.1.1.** Runs on a DXP4800 Pro with UGOS 1.22. It uses the unofficial interface
+> Status: **0.2.0.** Runs on a DXP4800 Pro with UGOS 1.22. It uses the unofficial interface
 > of the UGOS web UI, so a UGOS update can break it.
 
 ## Why
@@ -30,6 +30,14 @@ One device in Home Assistant with:
 - **problem sensors** for the system state, the temperature monitoring, the fans and every
   disk, pool and volume
 - the NAS's own system and temperature messages
+
+With the Docker socket mounted (optional), also one device per container:
+
+- a **problem sensor**: on if the container restarts in a loop, is dead, is unhealthy or
+  ended with an error. A container that ended with exit code 0 is a finished job, no problem.
+- its state and image
+- an **update entity** that turns on when the registry has a newer image for the tag in use.
+  The versions are the image digests; the registry is asked every 6 hours.
 
 Entity names and log messages are German.
 
@@ -63,10 +71,24 @@ Serial numbers are not published; the device is identified by a short hash.
 | `INTERVAL` | `30` | Seconds between two readings (at least 10) |
 | `MQTT_BASE_TOPIC` | `ugreen2mqtt` | Topic prefix |
 | `MQTT_DISCOVERY_PREFIX` | `homeassistant` | Home Assistant's discovery prefix |
+| `DOCKER_SOCKET` | `/var/run/docker.sock` | Docker socket; containers are read if it exists |
+| `DOCKER_UPDATE_HOURS` | `6` | Hours between two looks at the registry per image |
+| `DOCKER_IGNORE` | – | Container names to leave out, separated by commas |
 | `DEBUG_RAW` | `0` | `1` also publishes the raw answers under `<prefix>/raw/…` |
 | `LOG_LEVEL` | – | `DEBUG` for more log output |
 
 Every variable can also be given as `NAME_FILE`, pointing to a file that holds the value.
+
+## The Docker socket
+
+Container states and image updates need `/var/run/docker.sock` in the container. Whoever
+can reach that socket controls Docker, so decide knowingly: the program sends `GET` requests
+only (list containers, read image digests, ask the registry for a tag's digest), it accepts
+no commands from outside, and nothing but the readings leaves the NAS. Without the socket
+line in the compose file the container part is simply off.
+
+Images built on the NAS, or referenced by their ID, have nothing to compare and get no
+update entity. Entities of a removed container disappear while the program runs.
 
 ## Topics
 

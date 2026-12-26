@@ -15,6 +15,9 @@ services:
     command: ["python", "/app/ugreen2mqtt.py"]
     volumes:
       - /volume1/docker/ugreen2mqtt/ugreen2mqtt.py:/app/ugreen2mqtt.py:ro
+      # Optional: container states and image updates. The Docker socket lets a container
+      # control Docker; this program only reads from it. Remove the line to leave it out.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       - PYTHONUNBUFFERED=1
       - TZ=Europe/Berlin
