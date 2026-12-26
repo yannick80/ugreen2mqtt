@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -29,10 +30,11 @@ import struct
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 LOG = logging.getLogger("ugreen2mqtt")
 
 DISK_STATUS = {
@@ -91,6 +93,13 @@ class Settings:
         self.interval = max(10, int(env("INTERVAL", "30") or 30))
         self.base_topic = (env("MQTT_BASE_TOPIC", "ugreen2mqtt") or "ugreen2mqtt").strip("/")
         self.discovery_prefix = (env("MQTT_DISCOVERY_PREFIX", "homeassistant") or "").strip("/")
+        self.docker_socket = env("DOCKER_SOCKET", "/var/run/docker.sock") or ""
+        self.docker_update_hours = max(1.0, float(env("DOCKER_UPDATE_HOURS", "6") or 6))
+        self.docker_ignore = {
+            name.strip().lower()
+            for name in (env("DOCKER_IGNORE", "") or "").split(",")
+            if name.strip()
+        }
         self.debug_raw = (env("DEBUG_RAW", "0") or "0").lower() in ("1", "true", "yes")
 
     def missing(self) -> List[str]:
@@ -451,6 +460,190 @@ def device_info(raw: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     return info
 
 
+# --- Docker (optional: container states and image updates) -------------------------------------
+
+
+class DockerError(Exception):
+    pass
+
+
+class _UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._path)
+        self.sock = sock
+
+
+class Docker:
+    """Read-only questions to the Docker daemon over its socket (GET requests only)."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.s = settings
+        # image reference -> (time of the check, digest in the registry or None)
+        self._remote: Dict[str, Tuple[float, Optional[str]]] = {}
+        self._local: Dict[str, List[str]] = {}
+        self._warned: set = set()
+        self._checked: set = set()
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.s.docker_socket) and os.path.exists(self.s.docker_socket)
+
+    def get(self, path: str, timeout: float = 20) -> Any:
+        connection = _UnixConnection(self.s.docker_socket, timeout)
+        try:
+            connection.request("GET", path)
+            response = connection.getresponse()
+            body = response.read()
+        except (OSError, http.client.HTTPException) as err:
+            raise DockerError("Docker nicht lesbar: %s" % err) from None
+        finally:
+            connection.close()
+        if response.status != 200:
+            raise DockerError("Docker: HTTP %s für %s" % (response.status, path.split("?")[0]))
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise DockerError("Docker: unlesbare Antwort") from None
+
+    def _local_digests(self, image_id: str) -> List[str]:
+        if image_id not in self._local:
+            info = self.get("/images/%s/json" % urllib.parse.quote(image_id, safe=":"))
+            digests = [str(d).rpartition("@")[2] for d in info.get("RepoDigests") or []]
+            self._local[image_id] = [d for d in digests if d.startswith("sha256:")]
+        return self._local[image_id]
+
+    def _remote_digest(self, image: str) -> Optional[str]:
+        """What the registry has for this tag; asked every few hours only."""
+        now = time.monotonic()
+        cached = self._remote.get(image)
+        if cached and now - cached[0] < self.s.docker_update_hours * 3600:
+            return cached[1]
+        digest: Optional[str] = cached[1] if cached else None
+        try:
+            path = "/distribution/%s/json" % urllib.parse.quote(image, safe="/:@")
+            found = (self.get(path, timeout=40).get("Descriptor") or {}).get("digest")
+            digest = str(found) if found else None
+            if digest and image not in self._checked:
+                LOG.info("Update-Vergleich für %s funktioniert", image)
+                self._checked.add(image)
+        except DockerError as err:
+            # Say it once per image: without the registry no update can ever show.
+            log = LOG.debug if image in self._warned else LOG.warning
+            log("Kein Update-Vergleich für %s: %s", image, err)
+            self._warned.add(image)
+        self._remote[image] = (now, digest)
+        return digest
+
+    def containers(self) -> List[Dict[str, Any]]:
+        """Name, image, state, health, exit code and digests of every container."""
+        out: List[Dict[str, Any]] = []
+        for item in self.get("/containers/json?all=1"):
+            names = item.get("Names") or []
+            name = str(names[0]).lstrip("/") if names else str(item.get("Id", ""))[:12]
+            if not name or name.lower() in self.s.docker_ignore:
+                continue
+            status = str(item.get("Status") or "")
+            exit_code = re.search(r"Exited \((\d+)\)", status)
+            image = str(item.get("Image") or "")
+            entry: Dict[str, Any] = {
+                "name": name,
+                "image": image,
+                "state": str(item.get("State") or "").lower(),
+                "unhealthy": "(unhealthy)" in status,
+                "exit_code": int(exit_code.group(1)) if exit_code else None,
+                "installed": None,
+                "latest": None,
+            }
+            # An image given by its id, or built on the NAS, has no tag to compare.
+            if image and not image.startswith("sha256:") and item.get("ImageID"):
+                try:
+                    local = self._local_digests(str(item["ImageID"]))
+                except DockerError:
+                    local = []
+                if local:
+                    remote = self._remote_digest(image)
+                    entry["installed"] = local[0]
+                    entry["latest"] = remote if remote and remote not in local else local[0]
+            out.append(entry)
+        # Forget images no container uses any more.
+        used = {c["image"] for c in out}
+        self._remote = {k: v for k, v in self._remote.items() if k in used}
+        return out
+
+
+CONTAINER_STATE = {
+    "running": "Läuft",
+    "exited": "Beendet",
+    "restarting": "Startet neu",
+    "paused": "Pausiert",
+    "created": "Angelegt",
+    "dead": "Defekt",
+    "removing": "Wird entfernt",
+}
+
+
+def container_problem(container: Dict[str, Any]) -> bool:
+    """A container that should run and does not, or runs unhealthy."""
+    state = container.get("state")
+    if container.get("unhealthy") or state in ("restarting", "dead"):
+        return True
+    # Ended with exit code 0: a job that did its work.
+    return state == "exited" and container.get("exit_code") != 0
+
+
+def build_container_devices(
+    containers: List[Dict[str, Any]], nas: Dict[str, Any]
+) -> List[Tuple[Dict[str, Any], List[Entity]]]:
+    """One Home Assistant device per container, below the NAS."""
+    nas_id = nas["identifiers"][0]
+    out: List[Tuple[Dict[str, Any], List[Entity]]] = []
+    for container in containers:
+        ident = slug(container["name"])
+        if not ident:
+            continue
+        key = "container_" + ident
+        device = {
+            # Not "ugreen2mqtt_<hash>_…": these are no NAS readings.
+            "identifiers": [nas_id.replace("ugreen2mqtt_", "u2m_docker_") + "_" + ident],
+            "name": container["name"],
+            "manufacturer": "Docker",
+            "model": "Container",
+            "via_device": nas_id,
+        }
+        state = CONTAINER_STATE.get(container["state"], container["state"] or "Unbekannt")
+        if container["unhealthy"]:
+            state += " (nicht gesund)"
+        entities = [
+            _problem(key + "_problem", "Störung", container_problem(container)),
+            Entity(key + "_state", "Zustand", state, icon="mdi:docker"),
+        ]
+        if container["image"]:
+            entities.append(
+                Entity(key + "_image", "Image", container["image"][:250], icon="mdi:package-variant", diagnostic=True)
+            )
+        if container["installed"]:
+            entities.append(
+                Entity(
+                    key + "_update",
+                    "Image-Update",
+                    {
+                        "installed_version": container["installed"][:19],
+                        "latest_version": (container["latest"] or container["installed"])[:19],
+                        "title": container["image"],
+                    },
+                    kind="update",
+                )
+            )
+        out.append((device, entities))
+    return out
+
+
 # --- MQTT (publish only) ----------------------------------------------------------------------
 
 
@@ -601,9 +794,12 @@ def discovery_config(
         "origin": {"name": "ugreen2mqtt", "sw_version": VERSION},
     }
     if entity.kind == "binary_sensor":
-        config["value_template"] = "{{ 'ON' if value_json.%s else 'OFF' }}" % entity.key
+        config["value_template"] = "{{ 'ON' if value_json['%s'] else 'OFF' }}" % entity.key
+    elif entity.kind == "update":
+        # The value is an object with installed_version, latest_version and title.
+        config["value_template"] = "{{ value_json['%s'] | tojson }}" % entity.key
     else:
-        config["value_template"] = "{{ value_json.%s }}" % entity.key
+        config["value_template"] = "{{ value_json['%s'] }}" % entity.key
         # Without fresh values (the program hangs) the sensors become unavailable.
         config["expire_after"] = settings.interval * 6
     if entity.device_class:
@@ -639,6 +835,7 @@ class Bridge:
     def __init__(self, settings: Settings) -> None:
         self.s = settings
         self.ugos = Ugos(settings)
+        self.docker = Docker(settings)
         self.availability = settings.base_topic + "/availability"
         self.state_topic = settings.base_topic + "/state"
         self.mqtt = Mqtt(settings, self.availability)
@@ -668,12 +865,31 @@ class Bridge:
             self._set_online(False)
             return
         device = device_info(raw)
-        for entity in entities:
-            topic, config = discovery_config(entity, device, self.s, self.state_topic, self.availability)
-            payload = json.dumps(config, ensure_ascii=False, sort_keys=True)
-            if self._announced.get(topic) != payload:
-                self.mqtt.publish(topic, payload)
-                self._announced[topic] = payload
+        groups = [(device, entities)]
+        docker_read = False
+        if self.docker.enabled:
+            try:
+                groups += build_container_devices(self.docker.containers(), device)
+                docker_read = True
+            except DockerError as err:
+                LOG.warning("%s", err)
+        seen = set()
+        for group_device, group in groups:
+            for entity in group:
+                topic, config = discovery_config(
+                    entity, group_device, self.s, self.state_topic, self.availability
+                )
+                seen.add(topic)
+                payload = json.dumps(config, ensure_ascii=False, sort_keys=True)
+                if self._announced.get(topic) != payload:
+                    self.mqtt.publish(topic, payload)
+                    self._announced[topic] = payload
+        # A container that is gone takes its entities with it.
+        gone = [t for t in self._announced if t not in seen and "/u2m_docker_" in t]
+        for topic in gone if docker_read else []:
+            self.mqtt.publish(topic, "")
+            del self._announced[topic]
+        entities = [entity for _, group in groups for entity in group]
         state = {entity.key: entity.value for entity in entities}
         self.mqtt.publish(self.state_topic, json.dumps(state, ensure_ascii=False))
         if self.s.debug_raw:

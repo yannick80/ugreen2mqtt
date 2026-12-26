@@ -245,6 +245,7 @@ def stack(monkeypatch):
         "MQTT_PORT": str(broker.getsockname()[1]),
         "MQTT_USERNAME": "mq",
         "MQTT_PASSWORD": "mqpw",
+        "DOCKER_SOCKET": "",
     }.items():
         monkeypatch.setenv(name, value)
     yield got
@@ -296,3 +297,136 @@ def test_wrong_password_reports_offline(stack, monkeypatch):
     bridge.cycle()
     wait_for(got, 2)
     assert got[1:] == [("ugreen2mqtt/availability", "offline", True)]
+
+
+# --- Docker ---------------------------------------------------------------------------------------
+
+CONTAINERS = [
+    {"Names": ["/grafana"], "Image": "grafana/grafana:latest", "ImageID": "sha256:img1", "State": "running", "Status": "Up 2 hours (healthy)"},
+    {"Names": ["/influxdb"], "Image": "influxdb:2", "ImageID": "sha256:img2", "State": "running", "Status": "Up 3 days (unhealthy)"},
+    {"Names": ["/backup-job"], "Image": "alpine:3", "ImageID": "sha256:img3", "State": "exited", "Status": "Exited (0) 5 hours ago"},
+    {"Names": ["/crashed"], "Image": "sha256:img4", "ImageID": "sha256:img4", "State": "exited", "Status": "Exited (137) 1 hour ago"},
+    {"Names": ["/ignored"], "Image": "x:1", "ImageID": "sha256:img5", "State": "exited", "Status": "Exited (1) 1 hour ago"},
+]
+IMAGES = {
+    "sha256:img1": {"RepoDigests": ["grafana/grafana@sha256:" + "a" * 64]},
+    "sha256:img2": {"RepoDigests": ["influxdb@sha256:" + "b" * 64]},
+    "sha256:img3": {"RepoDigests": []},
+}
+REGISTRY = {
+    "grafana/grafana:latest": "sha256:" + "c" * 64,  # newer than the local image
+    "influxdb:2": "sha256:" + "b" * 64,
+}
+
+
+class FakeDocker(BaseHTTPRequestHandler):
+    asked = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        FakeDocker.asked.append(self.path)
+        data = None
+        if self.path == "/containers/json?all=1":
+            data = CONTAINERS
+        elif self.path.startswith("/images/"):
+            data = IMAGES.get(self.path[len("/images/") : -len("/json")])
+        elif self.path.startswith("/distribution/"):
+            digest = REGISTRY.get(self.path[len("/distribution/") : -len("/json")])
+            data = {"Descriptor": {"digest": digest}} if digest else None
+        if data is None:
+            self.send_error(404)
+            return
+        body = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture
+def docker_socket(tmp_path, monkeypatch):
+    import socketserver
+
+    class Server(socketserver.UnixStreamServer):
+        def get_request(self):
+            request, _ = super().get_request()
+            return request, ("docker", 0)
+
+    path = "/tmp/u2m-test-%d.sock" % threading.get_native_id()
+    Path(path).unlink(missing_ok=True)
+    server = Server(path, FakeDocker)
+    FakeDocker.asked = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("DOCKER_SOCKET", path)
+    monkeypatch.setenv("DOCKER_IGNORE", "Ignored")
+    yield path
+    server.shutdown()
+    server.server_close()
+    Path(path).unlink(missing_ok=True)
+
+
+def test_docker_containers(docker_socket):
+    docker = u.Docker(u.Settings())
+    assert docker.enabled
+    c = {x["name"]: x for x in docker.containers()}
+    assert set(c) == {"grafana", "influxdb", "backup-job", "crashed"}
+    assert c["grafana"]["installed"] == "sha256:" + "a" * 64
+    assert c["grafana"]["latest"] == "sha256:" + "c" * 64
+    assert c["influxdb"]["latest"] == c["influxdb"]["installed"]
+    assert c["backup-job"]["installed"] is None and c["crashed"]["installed"] is None
+    assert [u.container_problem(c[n]) for n in ("grafana", "influxdb", "backup-job", "crashed")] == [
+        False,
+        True,
+        False,
+        True,
+    ]
+    # The registry is asked once per image, not every round.
+    docker.containers()
+    assert len([p for p in FakeDocker.asked if p.startswith("/distribution/")]) == 2
+    assert not [p for p in FakeDocker.asked if not p.startswith(("/containers", "/images", "/distribution"))]
+
+
+def test_container_devices():
+    nas = {"identifiers": ["ugreen2mqtt_0a1b2c3d4e"]}
+    containers = [
+        {"name": "grafana", "image": "grafana/grafana:latest", "state": "running", "unhealthy": False,
+         "exit_code": None, "installed": "sha256:" + "a" * 64, "latest": "sha256:" + "c" * 64},
+        {"name": "2fast", "image": "", "state": "restarting", "unhealthy": False,
+         "exit_code": None, "installed": None, "latest": None},
+    ]
+    (dev, ents), (dev2, ents2) = u.build_container_devices(containers, nas)
+    assert dev["identifiers"] == ["u2m_docker_0a1b2c3d4e_grafana"] and dev["via_device"] == nas["identifiers"][0]
+    e = by_key(ents)
+    assert e["container_grafana_problem"].value is False and e["container_grafana_state"].value == "Läuft"
+    update = e["container_grafana_update"]
+    assert update.kind == "update" and update.value["latest_version"] == "sha256:cccccccccccc"
+    assert update.value["installed_version"] == "sha256:aaaaaaaaaaaa"
+    assert by_key(ents2)["container_2fast_problem"].value is True
+    topic, config = u.discovery_config(update, dev, u.Settings(), "s", "a")
+    assert topic == "homeassistant/update/u2m_docker_0a1b2c3d4e_grafana_container_grafana_update/config"
+    assert config["value_template"] == "{{ value_json['container_grafana_update'] | tojson }}"
+    assert "expire_after" not in config
+
+
+def test_end_to_end_with_docker(stack, docker_socket):
+    got = stack
+    bridge = u.Bridge(u.Settings())
+    bridge.cycle()
+    wait_for(got, 60)
+    topics = {t: p for t, p, _ in got[1:]}
+    state = json.loads(topics["ugreen2mqtt/state"])
+    assert state["container_influxdb_problem"] is True
+    assert state["container_grafana_update"]["title"] == "grafana/grafana:latest"
+    assert any("/u2m_docker_" in t and t.endswith("container_crashed_problem/config") for t in topics)
+    # A removed container takes its entities with it.
+    CONTAINERS.pop(3)
+    try:
+        before = len(got)
+        bridge.cycle()
+        wait_for(got, before + 3)
+        cleared = [t for t, p, _ in got[before:] if p == ""]
+        assert cleared and all("container_crashed" in t for t in cleared)
+    finally:
+        CONTAINERS.insert(3, {"Names": ["/crashed"], "Image": "sha256:img4", "ImageID": "sha256:img4", "State": "exited", "Status": "Exited (137) 1 hour ago"})
